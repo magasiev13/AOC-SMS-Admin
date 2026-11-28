@@ -39,17 +39,19 @@ from app.utils import as_utc_datetime
 
 COMPLIMENTARY_SUBSCRIPTION_STATUS = "complimentary"
 ACTIVE_SUBSCRIPTION_STATUSES = {"trialing", "active", COMPLIMENTARY_SUBSCRIPTION_STATUS}
-RELEVANT_STRIPE_EVENT_TYPES = {
+STRIPE_CHECKOUT_EVENT_TYPES = {
     "checkout.session.completed",
+    "checkout.session.async_payment_succeeded",
+    "checkout.session.async_payment_failed",
+    "checkout.session.expired",
+}
+RELEVANT_STRIPE_EVENT_TYPES = STRIPE_CHECKOUT_EVENT_TYPES | {
     "customer.subscription.created",
     "customer.subscription.updated",
     "customer.subscription.deleted",
     "invoice.payment_succeeded",
     "invoice.payment_failed",
     "invoice.paid",
-    "checkout.session.async_payment_succeeded",
-    "checkout.session.async_payment_failed",
-    "checkout.session.expired",
 }
 RECONCILEABLE_SUBSCRIPTION_STATUSES = {
     "trialing",
@@ -1909,6 +1911,31 @@ def _apply_stripe_event_to_billing_state(
     )
 
 
+def _is_unrelated_checkout(data_object: dict) -> bool:
+    """Route events on a shared Stripe account before trusting any payment proof."""
+    session_id = str(data_object.get("id") or "").strip()
+    if not session_id:
+        return False
+
+    metadata = data_object.get("metadata") or {}
+    transition_key = str(metadata.get("billing_transition_key") or "")
+    if transition_key.startswith("twinevia-checkout-") or (
+        metadata.get("organization_id") and metadata.get("billing_offer_version")
+    ):
+        return False
+    if StripeCheckoutSession.query.filter_by(stripe_checkout_session_id=session_id).first() is not None:
+        return False
+
+    # A customer can buy from multiple apps. An exact subscription, session, or
+    # reserved checkout key keeps genuine events on the payment verification path.
+    local_checkout = [OrganizationSubscription.checkout_request_session_id == session_id]
+    if transition_key:
+        local_checkout.append(OrganizationSubscription.checkout_request_key == transition_key)
+    if data_object.get("subscription"):
+        local_checkout.append(OrganizationSubscription.stripe_subscription_id == data_object["subscription"])
+    return OrganizationSubscription.query.filter(db.or_(*local_checkout)).first() is None
+
+
 def _populate_webhook_record(
     record: StripeWebhookEvent,
     *,
@@ -1917,16 +1944,19 @@ def _populate_webhook_record(
     data_object: dict,
     event_created_at: datetime | None,
     now: datetime,
+    unrelated_checkout: bool,
 ) -> None:
-    organization_id = _extract_organization_id(data_object)
     record.stripe_event_id = event_id
     record.event_type = event_type
     record.stripe_object_id = data_object.get("id")
     record.stripe_customer_id = data_object.get("customer")
     record.stripe_subscription_id = _stripe_subscription_id_from_data_object(event_type, data_object)
-    existing_organization_id = _existing_organization_id(organization_id)
-    if existing_organization_id is not None:
-        record.organization_id = existing_organization_id
+    if unrelated_checkout:
+        record.organization_id = None
+    else:
+        organization_id = _existing_organization_id(_extract_organization_id(data_object))
+        if organization_id is not None:
+            record.organization_id = organization_id
     record.signature_verified = True
     if event_created_at is not None:
         record.event_created_at = as_utc_datetime(event_created_at).replace(tzinfo=None)
@@ -1950,6 +1980,7 @@ def process_stripe_webhook_event(event: dict) -> StripeWebhookEvent:
     if event_created_at is None:
         raise RuntimeError(f"Stripe event {event_id} is missing a valid created timestamp.")
     now = utc_now()
+    unrelated_checkout = event_type in STRIPE_CHECKOUT_EVENT_TYPES and _is_unrelated_checkout(data_object)
 
     record = StripeWebhookEvent.query.filter_by(stripe_event_id=event_id).first()
     previous_status = record.status if record is not None else None
@@ -1975,6 +2006,7 @@ def process_stripe_webhook_event(event: dict) -> StripeWebhookEvent:
         _populate_webhook_record(
             record, event_id=event_id, event_type=event_type,
             data_object=data_object, event_created_at=event_created_at, now=now,
+            unrelated_checkout=unrelated_checkout,
         )
 
     if previous_status in {"processed", "ignored"}:
@@ -2018,13 +2050,13 @@ def process_stripe_webhook_event(event: dict) -> StripeWebhookEvent:
         # path returns its saved state without applying another payment.
         return process_stripe_webhook_event(event)
 
-    if event_type not in RELEVANT_STRIPE_EVENT_TYPES:
+    if unrelated_checkout or event_type not in RELEVANT_STRIPE_EVENT_TYPES:
         ignored = StripeWebhookEvent.query.filter_by(stripe_event_id=event_id).first()
         if ignored is None:
             raise RuntimeError("Stripe webhook ledger record disappeared during ignore flow.")
         ignored.status = "ignored"
         ignored.processed_at = _billing_utc_now()
-        ignored.last_error = None
+        ignored.last_error = "Checkout is outside Twinevia billing." if unrelated_checkout else None
         ignored.last_seen_at = _billing_utc_now()
         db.session.commit()
         current_app.logger.info(
