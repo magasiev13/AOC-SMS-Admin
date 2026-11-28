@@ -1,7 +1,11 @@
+import hashlib
+import hmac
 import importlib
+import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import timedelta
 from decimal import Decimal
@@ -236,6 +240,7 @@ class TestStripeWebhookHardening(unittest.TestCase):
         checkout_session = {
             "id": "cs_test_staged_setup",
             "status": "complete",
+            "livemode": True,
             "payment_status": "paid",
             "mode": "payment",
             "currency": "usd",
@@ -263,18 +268,16 @@ class TestStripeWebhookHardening(unittest.TestCase):
         mock_stripe.PaymentIntent.retrieve.return_value = {
             "id": "pi_test_staged_setup",
             "status": "succeeded",
+            "livemode": True,
             "currency": "usd",
             "amount_received": 14999,
         }
         mock_stripe_module.return_value = mock_stripe
-        event = {
-            "id": "evt_test_staged_setup",
-            "type": "checkout.session.completed",
-            "created": 1773898071,
-            "data": {"object": checkout_session},
-        }
-
-        self.process_stripe_webhook_event(event)
+        response = self._post_signed_checkout_event(
+            "evt_test_staged_setup", "checkout.session.completed", checkout_session,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.StripeWebhookEvent.query.filter_by(stripe_event_id="evt_test_staged_setup").one().status, "processed")
 
         self.assertEqual(self.subscription.status, "incomplete")
         self.assertEqual(self.subscription.stripe_customer_id, "cus_test_staged")
@@ -518,6 +521,70 @@ class TestStripeWebhookHardening(unittest.TestCase):
 
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.StripeWebhookEvent.query.count(), 0)
+
+    def _post_signed_checkout_event(self, event_id, event_type, checkout):
+        self.app.config["STRIPE_LIVE_CONFIGURATION_REQUIRED"] = True
+        timestamp = int(time.time())
+        payload = json.dumps({
+            "id": event_id, "object": "event", "type": event_type, "created": timestamp,
+            "livemode": True, "data": {"object": checkout},
+        })
+        secret = self.app.config["STRIPE_WEBHOOK_SECRET"].encode()
+        signature = hmac.new(secret, f"{timestamp}.{payload}".encode(), hashlib.sha256).hexdigest()
+        return self.client.post(
+            "/webhooks/stripe", data=payload, content_type="application/json",
+            headers={"Stripe-Signature": f"t={timestamp},v1={signature}"},
+        )
+
+    @patch("app.services.billing_service._stripe_module")
+    def test_signed_unrelated_checkouts_are_acknowledged_without_billing_changes(self, mock_stripe_module):
+        self.subscription.stripe_customer_id = "cus_shared"
+        self.db.session.add(self.StripeWebhookEvent(
+            stripe_event_id="evt_shared_completed", event_type="checkout.session.completed",
+            status="failed", signature_verified=True, attempt_count=3,
+            last_error="Checkout does not identify an existing organization.",
+        ))
+        self.db.session.commit()
+        cases = {
+            "completed": {"payment_link": "plink_external", "metadata": {}},
+            "async_payment_succeeded": {"client_reference_id": "external-order", "metadata": {"serviceSlug": "home-visit"}},
+            "async_payment_failed": {"client_reference_id": str(self.organization.id), "metadata": {}},
+            "expired": {"metadata": {"organization_id": str(self.organization.id)}},
+        }
+        for suffix, fields in cases.items():
+            with self.subTest(event_type=suffix):
+                event_id = f"evt_shared_{suffix}"
+                checkout = {"id": f"cs_live_external_{suffix}", "customer": "cus_shared",
+                            "mode": "payment", "payment_status": "paid", **fields}
+                for _ in range(2):
+                    response = self._post_signed_checkout_event(event_id, f"checkout.session.{suffix}", checkout)
+                    self.assertEqual(response.status_code, 200)
+                record = self.StripeWebhookEvent.query.filter_by(stripe_event_id=event_id).one()
+                self.assertEqual(record.status, "ignored")
+                self.assertEqual(record.attempt_count, 5 if suffix == "completed" else 2)
+                self.assertTrue(record.signature_verified)
+                self.assertIsNone(record.organization_id)
+        self.assertEqual(self.subscription.status, "incomplete")
+        self.assertEqual(self.subscription.stripe_customer_id, "cus_shared")
+        self.assertIsNone(self.subscription.billing_incident_code)
+        self.assertEqual(self.StripeCheckoutSession.query.count(), 0)
+        mock_stripe_module.assert_not_called()
+
+    @patch("app.services.billing_service._stripe_module")
+    def test_signed_known_checkout_still_fails_if_payment_cannot_be_verified(self, mock_stripe_module):
+        session_id = "cs_live_twinevia_issued"
+        self._issue_checkout_session(session_id)
+        mock_stripe_module.return_value.checkout.Session.retrieve.return_value = {"id": session_id}
+        response = self._post_signed_checkout_event(
+            "evt_known_checkout_invalid_proof", "checkout.session.completed",
+            {"id": session_id, "mode": "subscription", "payment_status": "paid", "metadata": {}},
+        )
+
+        self.assertEqual(response.status_code, 500)
+        record = self.StripeWebhookEvent.query.filter_by(stripe_event_id="evt_known_checkout_invalid_proof").one()
+        self.assertEqual(record.status, "failed")
+        self.assertEqual(self.subscription.status, "incomplete")
+        mock_stripe_module.return_value.checkout.Session.retrieve.assert_called_once_with(session_id)
 
     @patch("app.services.billing_service._stripe_module")
     def test_reconcile_billing_subscriptions_repairs_incomplete_subscription(self, mock_stripe_module) -> None:
